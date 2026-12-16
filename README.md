@@ -16,7 +16,7 @@ The headline result is a statistically perfect 0.99999 normalized validation los
 * **Objective A: Proving the Scaling Law.** I wanted to mathematically prove that as a neural network gets wider (more parameters), its fundamental understanding of language improves in a predictable, exponential curve, even if it reads the exact same amount of data.
   * *Answer:* Validation loss predictably decayed following a strict power-law exponent as model capacity scaled up, absorbing an identical learning rate schedule without instability (Section 4.1).
 * **Objective B: The GQA "Free Lunch" Hypothesis.** The industry hypothesis is that if you take deleted memory parameters and inject them into the model's reasoning engine (the Feed-Forward Network), the model will perform just as well while running much faster.
-  * *Answer:* GQA maintained exact performance parity via iso-parameter scaling (Section 4.2), but failed to increase real-world throughput on Apple MPS due to tensor contiguous memory overhead and AMX-hostile matrix tiling constraints (Section 4.4).
+  * *Answer:* GQA maintained exact performance parity via iso-parameter scaling (Section 4.2). On Apple MPS, GQA decoding first looked 23-29% slower than MHA. That came from the inference code copying the K/V cache every step. With the copy removed, GQA decodes about as fast as MHA at 5M and 25-28% faster at 10M and 20M. The 3M GQA model is still about 2x slower than 3M MHA. The cause is not found (see Key Finding 5).
 
 ## Experimental Setup
 
@@ -49,7 +49,7 @@ Iso-parameter scaling flawlessly preserves optimization trajectory. MHA and GQA 
 All models experienced severe slope convergence deep into training, flattening to an identical rate of -0.00020 to -0.00060 per 1000 steps. This proves optimization was definitively bottlenecked by the 200M token dataset's inherent difficulty rather than parameter capacity (Section 4.3).
 
 ### 4. Hardware Throughput
-Training throughput speeds revealed severe non-monotonic scaling penalties for 3M and 20M GQA models due to MPS hardware constraints and contiguous tensor overhead (Section 4.4). On CUDA with native FlashAttention support, GQA would bypass these bottlenecks and produce real wall-clock speedup (Section 4.4).
+Training throughput showed non-monotonic results for GQA: slower at 3M and 20M, faster at 5M and 10M (Section 4.4). The training `model.py` uses the same expand-and-reshape code as the old inference path, so the K/V copy is a likely cause here too. I did not re-run training with the fix, so this is untested. The AMX tiling explanation (`ffn_dim` not a multiple of 128) is also untested, and no CUDA run has been done.
 
 | Model | Type | Params | Mean tok/sec |
 |---|---|---|---|
@@ -63,18 +63,63 @@ Training throughput speeds revealed severe non-monotonic scaling penalties for 3
 | RUN_7(20M_GQA) | GQA (4:1) | 19.67M | 4708 tok/sec (Apple M2 Air, MPS backend) |
 
 ### 5. Inference Benchmarks
-Inference throughput exhibited universal deceleration for GQA models on MPS due to AMX-hostile matrix shapes and lack of native non-contiguous tensor support (Section 4.4). Extrapolating to a production CUDA environment, the 13% FLOP reduction of GQA would translate into actual speedups (Section 4.4).
+**GQA was slower in the first benchmark because of the inference code, not because of GQA.** The first benchmark showed every GQA model 23-29% slower than its MHA twin (for example 20M: 111.21 MHA vs 85.28 GQA tok/s). 
 
-| Model | Type | Params | Mean tok/sec | Std Dev | Min | Max | Notes |
-|-------|------|--------|--------------|---------|-----|-----|-------|
-| RUN_1(3M) | MHA | 2.75M | 154.09 tok/sec (Apple M2 Air, MPS backend) | 8.09 | 142.83 | 161.83 | None |
-| RUN_3(5M) | MHA | 5.12M | 143.43 tok/sec (Apple M2 Air, MPS backend) | 9.43 | 127.08 | 149.26 | None |
-| RUN_4(10M) | MHA | 10.10M | 135.99 tok/sec (Apple M2 Air, MPS backend) | 5.87 | 129.30 | 143.54 | None |
-| RUN_2(20M) | MHA | 19.67M | 111.21 tok/sec (Apple M2 Air, MPS backend) | 1.45 | 108.71 | 112.39 | None |
-| RUN_8(3M_GQA) | GQA (4:1) | 2.75M | 108.85 tok/sec (Apple M2 Air, MPS backend) | 3.74 | 103.28 | 112.80 | Anomaly: Slower than 3M MHA despite GQA |
-| RUN_6(5M_GQA) | GQA (2:1) | 5.12M | 103.78 tok/sec (Apple M2 Air, MPS backend) | 7.57 | 92.47 | 110.95 | Anomaly: Slower than 5M MHA despite GQA |
-| RUN_5(10M_GQA) | GQA (4:1) | 10.10M | 103.99 tok/sec (Apple M2 Air, MPS backend) | 3.32 | 98.96 | 107.80 | Anomaly: Slower than 10M MHA despite GQA |
-| RUN_7(20M_GQA) | GQA (4:1) | 19.67M | 85.28 tok/sec (Apple M2 Air, MPS backend) | 2.87 | 81.15 | 87.66 | Anomaly: Slower than 20M MHA despite GQA |
+*Cause.* `inference.py` expanded the cached K/V from `n_kv_heads` to `n_heads` in every layer at every decode step (`expand(...).reshape(...)`, then `.contiguous()`). For GQA, `reshape` of an expanded tensor makes a copy, so each step wrote out a full MHA-sized K and V and ran extra copy ops. MHA has nothing to expand, so it skipped all of this. The KV cache itself was already stored at `n_kv_heads`.
+
+*Fix.* The query heads that share a KV head are folded into the sequence axis instead: `q` goes from `(B, n_heads, T, d)` to `(B, n_kv_heads, h_factor*T, d)`, and K/V are read from the cache as they are. Decoding (T = 1) needs no mask. Prefill uses a causal mask repeated once per group. Weights and outputs do not change. The old path is still available with `--attn legacy`. A second variant, `--attn sdpa_gqa` (`enable_gqa=True` in SDPA), ran at the same speed within noise. `fold` is the default because it does not depend on SDPA's GQA support.
+
+*Correctness.* For all 8 models (final checkpoints, step 24413), `fold` and `sdpa_gqa` produce the same 200 greedy tokens as `legacy`. The maximum absolute difference in the prompt logits is 0.0 in both bf16 autocast and fp32. In the 200 decode steps the largest logit difference is 0.0625 (bf16, 10M and 20M GQA with `fold`) and 0.0 elsewhere, without changing any token.
+
+*Method.* Apple M2 Air, 16 GB, MPS, PyTorch 2.9.1. Prompt: `"First Citizen:\nBefore we proceed any further, hear me speak."` (17 tokens), 200 new tokens, greedy, bf16 autocast, as in `inference.py`. Per model: 2 warmup runs, then 10 timed runs per variant, with the variants interleaved run by run. `torch.mps.synchronize()` runs before and after the timer. Speed is 199 tokens divided by the time of the decode loop, including `.item()` and detokenisation per token. Reproduce with `benchmark_inference.py` (below). The prompt and run count of the first benchmark were not recorded, so its absolute numbers are not comparable with these. Other apps were running during the benchmark, which explains the large spread on some models (std up to 29 tok/s).
+
+| Model | Type | Legacy tok/s (mean ± std) | Fixed tok/s (mean ± std) | Change |
+|---|---|---|---|---|
+| RUN_1(3M) | MHA | 232.99 ± 14.88 | 229.39 ± 18.66 | -1.5% |
+| RUN_3(5M) | MHA | 196.03 ± 12.83 | 207.30 ± 4.24 | +5.7% |
+| RUN_4(10M) | MHA | 163.56 ± 24.00 | 157.57 ± 29.31 | -3.7% |
+| RUN_2(20M) | MHA | 121.30 ± 20.04 | 123.78 ± 20.79 | +2.0% |
+| RUN_8(3M_GQA) | GQA (4:1) | 115.71 ± 12.58 | 114.85 ± 16.69 | -0.7% |
+| RUN_6(5M_GQA) | GQA (2:1) | 128.63 ± 2.71 | 201.84 ± 11.62 | +56.9% |
+| RUN_5(10M_GQA) | GQA (4:1) | 118.78 ± 9.27 | 197.21 ± 7.83 | +66.0% |
+| RUN_7(20M_GQA) | GQA (4:1) | 92.16 ± 10.16 | 158.63 ± 11.75 | +72.1% |
+
+MHA changes are within noise, as expected: the MHA path has no copy to remove. GQA speed relative to MHA at the same size (mean tok/s):
+
+| Size | GQA vs MHA, legacy | GQA vs MHA, fixed |
+|---|---|---|
+| 3M | -50.3% | -49.9% |
+| 5M | -34.4% | -2.6% |
+| 10M | -27.4% | +25.2% |
+| 20M | -24.0% | +28.2% |
+
+The 10M and 20M MHA runs were the noisiest (see min/max below). Using medians, the fixed gaps are +19.9% (10M) and +30.4% (20M), and the legacy gaps are -26.3% and -24.1%.
+
+<details>
+<summary>Full statistics (tok/s)</summary>
+
+| Model | Variant | Mean | Std | Min | Max | Median |
+|---|---|---|---|---|---|---|
+| RUN_1(3M) | legacy | 232.99 | 14.88 | 191.39 | 241.46 | 237.44 |
+| RUN_1(3M) | fold | 229.39 | 18.66 | 195.16 | 247.06 | 236.48 |
+| RUN_3(5M) | legacy | 196.03 | 12.83 | 171.33 | 206.46 | 201.37 |
+| RUN_3(5M) | fold | 207.30 | 4.24 | 202.14 | 214.12 | 206.72 |
+| RUN_4(10M) | legacy | 163.56 | 24.00 | 115.56 | 190.57 | 167.29 |
+| RUN_4(10M) | fold | 157.57 | 29.31 | 109.55 | 188.68 | 166.43 |
+| RUN_2(20M) | legacy | 121.30 | 20.04 | 81.61 | 141.07 | 125.83 |
+| RUN_2(20M) | fold | 123.78 | 20.79 | 81.82 | 151.60 | 122.42 |
+| RUN_8(3M_GQA) | legacy | 115.71 | 12.58 | 93.17 | 129.90 | 116.60 |
+| RUN_8(3M_GQA) | fold | 114.85 | 16.69 | 88.73 | 132.34 | 119.94 |
+| RUN_6(5M_GQA) | legacy | 128.63 | 2.71 | 122.59 | 131.45 | 128.86 |
+| RUN_6(5M_GQA) | fold | 201.84 | 11.62 | 175.57 | 212.83 | 205.05 |
+| RUN_5(10M_GQA) | legacy | 118.78 | 9.27 | 98.47 | 127.01 | 123.21 |
+| RUN_5(10M_GQA) | fold | 197.21 | 7.83 | 181.45 | 207.64 | 199.48 |
+| RUN_7(20M_GQA) | legacy | 92.16 | 10.16 | 70.76 | 103.52 | 95.46 |
+| RUN_7(20M_GQA) | fold | 158.63 | 11.75 | 136.21 | 172.76 | 159.66 |
+
+</details>
+
+**What is still open.** The 3M GQA model (`n_kv_heads = 1`, `ffn_dim = 448`) is about 2x slower than the 3M MHA model both before and after the fix. So its slowdown does not come from the K/V copy. Timing single layers on this machine showed both the attention block and the MLP of the 3M GQA model taking longer than those of the 3M MHA model. That fits the earlier guess that `ffn_dim = 448` suits the matrix kernels badly, but this was not isolated. At these sizes decoding is probably limited by per-op overhead more than by memory bandwidth (not measured), so GQA's smaller KV cache has little to save at a 256-token context. No longer-context run was done.
 
 ## Visualizations
 
@@ -112,17 +157,32 @@ MODEL_PATH = "RUN_1(3M)/checkpoints/3_MHA.pt"
 
 python inference.py --prompt "your text here" --max_tokens 200
 ```
-Note: MPS activates automatically on Apple Silicon. CUDA users will see faster GQA inference due to native FlashAttention support.
+Pick the attention variant with `--attn fold` (default), `sdpa_gqa` or `legacy`; all give the same tokens. Use `--ckpt` to pass a checkpoint path. MPS activates automatically on Apple Silicon. Nothing here has been run on CUDA.
+
+## Reproducing the Inference Benchmark
+
+`benchmark_inference.py` checks that the variants agree (tokens and logits) and then times them. Weights are not part of the repo; `--ckpt_root` points to a folder that holds `RUN_*/checkpoints/gpt_ckpt_step_24413.pt`. It only reads from that folder. The raw numbers behind the tables above are in `results/inference_benchmark_m2_air.json`.
+
+```bash
+python benchmark_inference.py --ckpt_root /path/to/weights --attn legacy fold sdpa_gqa --runs 10 --warmup 2 --out results.json
+
+# longer generation, one model pair (quality past the 256-token training context is not meaningful, only speed)
+python benchmark_inference.py --ckpt_root /path/to/weights --models "RUN_2(20M)" "RUN_7(20M_GQA)" \
+    --attn legacy fold --long_context 1536 --no_detok --skip_check
+```
 
 ## Limitations
 
 * Identical LR schedule across scales: deliberate isolation choice, implications discussed in Section 4.1
 * 200M token budget: slope convergence evidence in Section 4.3 suggests larger models are underutilised
-* All throughput numbers are MPS-specific: Section 4.4 explains why CUDA results would differ
+* All throughput numbers are MPS-specific and from one machine (M2 Air, other apps running). Training throughput was not re-measured after the attention finding in Key Finding 5
+* Inference was timed at a short context (about 217 tokens). The longer-context case, where GQA's smaller KV cache should matter more, was not measured
 
 ## Future Work
 
-* Retrain 3M and 20M GQA with `ffn_dim` rounded to nearest multiple of 128 to isolate AMX kernel tiling effect
+* Find why the 3M GQA model is about 2x slower than 3M MHA (profile its attention and MLP; test `ffn_dim` rounded to a multiple of 128)
+* Re-run training throughput with the folded attention to see how much of the training slowdown was the K/V copy
+* Measure inference at longer contexts (1k+ tokens), where the KV cache is larger
 * Run identical experiment on CUDA to validate 13% FLOP reduction produces real wall-clock speedup
 * Extend token budget past 200M to test whether slope convergence persists or larger models diverge
 * Investigate the 8866ms system freeze symptom in RUN_4 at step 18000 using OS-level telemetry to determine if it was a thermal throttle or an I/O swap block
