@@ -21,6 +21,14 @@ class ModelArgs:
     device: str
     max_batch_size: int = 1
     norm_eps: float = 1e-5
+    attn_impl: str = "fold"  # see ATTN_IMPLS
+
+
+# Attention implementations (all give the same outputs, they differ in how K/V reach SDPA):
+#   fold      - fold the query groups into the sequence axis, so K/V stay at n_kv_heads (default)
+#   sdpa_gqa  - pass un-expanded K/V to SDPA with enable_gqa=True
+#   legacy    - expand K/V to n_heads and copy them every step (original code, kept for comparison)
+ATTN_IMPLS = ("fold", "sdpa_gqa", "legacy")
 
 
 def precompute_theta_pos_frequencies(head_dim, seq_len, device, theta=10000.0):
@@ -52,6 +60,8 @@ class GQA(nn.Module):
         assert args.n_heads % args.n_kv_heads == 0, "n_heads must be divisible by n_kv_heads"
         self.head_dim = self.dim // self.n_heads
         self.h_factor = self.n_heads // self.n_kv_heads
+        assert args.attn_impl in ATTN_IMPLS, f"attn_impl must be one of {ATTN_IMPLS}"
+        self.attn_impl = args.attn_impl
 
         self.c_attn = nn.Linear(
             self.dim,
@@ -83,25 +93,52 @@ class GQA(nn.Module):
         self.cache_k[:B, :, start_pos:start_pos+T] = k
         self.cache_v[:B, :, start_pos:start_pos+T] = v
 
-        k = self.cache_k[:B, :, :start_pos+T]
-        v = self.cache_v[:B, :, :start_pos+T]
+        S = start_pos + T
+        k = self.cache_k[:B, :, :S]   # (B, n_kv, S, d), read straight from the cache
+        v = self.cache_v[:B, :, :S]
 
-        k = k[:, :, None, :, :].expand(B, self.n_kv_heads, self.h_factor, start_pos+T, self.head_dim)
-        k = k.reshape(B, self.n_heads, start_pos+T, self.head_dim)
-
-        v = v[:, :, None, :, :].expand(B, self.n_kv_heads, self.h_factor, start_pos+T, self.head_dim)
-        v = v.reshape(B, self.n_heads, start_pos+T, self.head_dim)
-
-        # Avoid non-contiguous tensor copy penalty on M2 as found in extended_analysis.md
-        if self.h_factor > 1:
-            k = k.contiguous()
-            v = v.contiguous()
-
-        is_causal = T > 1
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+        if self.attn_impl == "legacy":
+            y = self._attn_legacy(q, k, v, B, T, S)
+        elif self.attn_impl == "sdpa_gqa":
+            y = self._attn_sdpa_gqa(q, k, v, T, S)
+        else:
+            y = self._attn_fold(q, k, v, B, T, S)
 
         y = y.transpose(1, 2).contiguous().reshape(B, T, C)
         return self.c_proj(y)
+
+    def _attn_fold(self, q, k, v, B, T, S):
+        """Fold query groups into the sequence axis so K/V are never expanded or copied.
+
+        Query head i uses KV head i // h_factor, so the h_factor query heads of one KV head
+        are adjacent. q (B, n_heads, T, d) -> (B, n_kv, h_factor*T, d); row g*T + t is
+        query head (kv*h_factor + g) at position t. K and V stay (B, n_kv, S, d).
+        """
+        h = self.h_factor
+        q = q.reshape(B, self.n_kv_heads, h * T, self.head_dim)
+        if T == 1:
+            mask = None  # decode: one new token sees the whole cache, no mask needed
+        else:
+            # Prefill: query t sees keys 0..S-T+t. The mask repeats once per group, matching the fold order.
+            mask = torch.ones(T, S, dtype=torch.bool, device=q.device).tril(S - T).repeat(h, 1)
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        return y.reshape(B, self.n_heads, T, self.head_dim)
+
+    def _attn_sdpa_gqa(self, q, k, v, T, S):
+        """Let SDPA handle the grouping with enable_gqa=True (K/V stay at n_kv_heads)."""
+        mask = None if T == 1 else torch.ones(T, S, dtype=torch.bool, device=q.device).tril(S - T)
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=self.h_factor > 1)
+
+    def _attn_legacy(self, q, k, v, B, T, S):
+        """Original code: expand K/V to n_heads. For GQA the reshape copies the full K/V every step."""
+        k = k[:, :, None, :, :].expand(B, self.n_kv_heads, self.h_factor, S, self.head_dim)
+        k = k.reshape(B, self.n_heads, S, self.head_dim)
+        v = v[:, :, None, :, :].expand(B, self.n_kv_heads, self.h_factor, S, self.head_dim)
+        v = v.reshape(B, self.n_heads, S, self.head_dim)
+        if self.h_factor > 1:
+            k = k.contiguous()
+            v = v.contiguous()
+        return F.scaled_dot_product_attention(q, k, v, is_causal=T > 1)
 
 
 class MLP(nn.Module):
@@ -160,7 +197,13 @@ class LLAMA(nn.Module):
         return logits
 
 
-def load_model(checkpoint_path, max_seq_len):
+def set_attn_impl(model, attn_impl):
+    assert attn_impl in ATTN_IMPLS, f"attn_impl must be one of {ATTN_IMPLS}"
+    for layer in model.layers:
+        layer.attn.attn_impl = attn_impl
+
+
+def load_model(checkpoint_path, max_seq_len, attn_impl="fold"):
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     print(f"Loading checkpoint from {checkpoint_path} on {device}...")
     
@@ -195,7 +238,8 @@ def load_model(checkpoint_path, max_seq_len):
         vocab_size=vocab_size,
         max_seq_len=max_seq_len,
         device=device,
-        max_batch_size=1
+        max_batch_size=1,
+        attn_impl=attn_impl
     )
 
     model = LLAMA(args)
@@ -214,6 +258,9 @@ def main():
     parser = argparse.ArgumentParser(description="LLAMA Inference")
     parser.add_argument("--prompt", type=str, required=True, help="Text prompt to start generation")
     parser.add_argument("--max_tokens", type=int, default=200, help="Maximum number of tokens to generate")
+    parser.add_argument("--ckpt", type=str, default=MODEL_PATH, help="Checkpoint path")
+    parser.add_argument("--attn", type=str, default="fold", choices=ATTN_IMPLS,
+                        help="Attention implementation (legacy = original K/V expand+copy)")
     args = parser.parse_args()
 
     tokenizer = Tokenizer.from_file("tokenizer.json")
@@ -221,7 +268,7 @@ def main():
     
     # Ensure cache length can handle the generated sequence
     max_seq_len = len(prompt_tokens) + args.max_tokens + 10
-    model, device = load_model(MODEL_PATH, max_seq_len)
+    model, device = load_model(args.ckpt, max_seq_len, args.attn)
 
     input_ids = torch.tensor([prompt_tokens], dtype=torch.long, device=device)
     
